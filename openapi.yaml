@@ -1,0 +1,367 @@
+openapi: 3.0.3
+info:
+  title: High-Throughput Inventory Reservation System
+  description: |-
+    Production-ready API for managing inventory reservations during flash sales.
+    
+    Features:
+    - Pessimistic and optimistic locking strategies
+    - Redis-based distributed locking and pre-reservation
+    - Saga pattern for payment flow with compensating transactions
+    - Idempotency support
+    - Auto-expiry of unconfirmed reservations
+    
+  version: 1.0.0
+  contact:
+    name: API Support
+    
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: http://localhost:8081
+    description: API Instance 1
+  - url: http://localhost:8082
+    description: API Instance 2
+
+tags:
+  - name: Reservations
+    description: Inventory reservation operations
+  - name: Inventory
+    description: Inventory status queries
+  - name: Health
+    description: Health and readiness checks
+
+paths:
+  /reserve:
+    post:
+      tags:
+        - Reservations
+      summary: Reserve inventory
+      description: |-
+        Request to reserve N units of an item. Returns immediately with a reservation ID and TTL.
+        The reservation will be held for a configurable TTL (default 5 minutes).
+        
+        **Idempotency**: Multiple requests with the same `idempotency_key` will return the same reservation.
+        
+        **Concurrency**: Uses configured lock strategy (pessimistic/optimistic/redis) to prevent overselling.
+        
+      operationId: reserve
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReserveRequest'
+            examples:
+              basic:
+                value:
+                  item_id: "item-001"
+                  quantity: 5
+                  user_id: "user-12345"
+                  idempotency_key: "idem-abc-123"
+      responses:
+        '201':
+          description: Reservation created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Insufficient stock or reservation conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /confirm:
+    post:
+      tags:
+        - Reservations
+      summary: Confirm reservation
+      description: |-
+        Confirm a reservation after payment succeeds. This executes the Saga pattern:
+        1. Attempt payment (simulated)
+        2. On success: Confirm reservation and make stock reduction permanent
+        3. On failure: Execute compensating transaction (release stock)
+        
+        The saga has configurable retry logic with exponential backoff.
+        
+      operationId: confirm
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmRequest'
+            examples:
+              basic:
+                value:
+                  reservation_id: "res-abc-123"
+      responses:
+        '200':
+          description: Reservation confirmed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfirmResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Reservation cannot be confirmed (payment failed or invalid state)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /release:
+    post:
+      tags:
+        - Reservations
+      summary: Release reservation
+      description: |-
+        Manually release a reservation (e.g., when payment fails or user abandons cart).
+        Returns stock to the available pool.
+        
+        This is also called automatically when reservations expire (based on TTL).
+        
+      operationId: release
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReleaseRequest'
+            examples:
+              basic:
+                value:
+                  reservation_id: "res-abc-123"
+      responses:
+        '200':
+          description: Reservation released successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleaseResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Reservation cannot be released (invalid state)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /inventory/{item_id}:
+    get:
+      tags:
+        - Inventory
+      summary: Get inventory status
+      description: Returns current inventory snapshot including available, reserved, and total stock
+      operationId: getInventory
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+          example: "item-001"
+      responses:
+        '200':
+          description: Inventory status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InventorySnapshot'
+        '404':
+          description: Item not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /healthz:
+    get:
+      tags:
+        - Health
+      summary: Health check
+      description: Returns OK if the service is running
+      operationId: health
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "ok"
+
+  /readyz:
+    get:
+      tags:
+        - Health
+      summary: Readiness check
+      description: Returns OK if the service is ready to accept traffic (database connected)
+      operationId: readiness
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "ready"
+        '503':
+          description: Service is not ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  schemas:
+    ReserveRequest:
+      type: object
+      required:
+        - item_id
+        - quantity
+        - user_id
+      properties:
+        item_id:
+          type: string
+          description: ID of the item to reserve
+          example: "item-001"
+        quantity:
+          type: integer
+          minimum: 1
+          description: Number of units to reserve
+          example: 5
+        user_id:
+          type: string
+          description: ID of the user making the reservation
+          example: "user-12345"
+        idempotency_key:
+          type: string
+          description: Optional idempotency key for safe retries
+          example: "idem-abc-123"
+
+    ReservationResponse:
+      type: object
+      properties:
+        reservation_id:
+          type: string
+          example: "res-abc-123"
+        item_id:
+          type: string
+          example: "item-001"
+        quantity:
+          type: integer
+          example: 5
+        status:
+          type: string
+          enum: [pending, confirmed, released, expired]
+          example: "pending"
+        expires_at:
+          type: string
+          format: date-time
+          example: "2024-01-20T12:05:00Z"
+        ttl_seconds:
+          type: integer
+          description: Time to live in seconds
+          example: 300
+
+    ConfirmRequest:
+      type: object
+      required:
+        - reservation_id
+      properties:
+        reservation_id:
+          type: string
+          example: "res-abc-123"
+
+    ConfirmResponse:
+      type: object
+      properties:
+        reservation_id:
+          type: string
+          example: "res-abc-123"
+        status:
+          type: string
+          example: "confirmed"
+        message:
+          type: string
+          example: "Reservation confirmed successfully"
+
+    ReleaseRequest:
+      type: object
+      required:
+        - reservation_id
+      properties:
+        reservation_id:
+          type: string
+          example: "res-abc-123"
+
+    ReleaseResponse:
+      type: object
+      properties:
+        reservation_id:
+          type: string
+          example: "res-abc-123"
+        status:
+          type: string
+          example: "released"
+        message:
+          type: string
+          example: "Reservation released successfully"
+
+    InventorySnapshot:
+      type: object
+      properties:
+        item_id:
+          type: string
+          example: "item-001"
+        sku:
+          type: string
+          example: "FLASH-SALE-001"
+        total_stock:
+          type: integer
+          example: 1000
+        available_stock:
+          type: integer
+          example: 500
+        reserved_stock:
+          type: integer
+          example: 50
+        timestamp:
+          type: string
+          format: date-time
+          example: "2024-01-20T12:00:00Z"
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: "Conflict"
+        message:
+          type: string
+          example: "insufficient stock: requested 10, available 5"

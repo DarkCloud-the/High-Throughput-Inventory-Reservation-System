@@ -1,0 +1,191 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: inventory-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: inventory
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: inventory-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  migrate:
+    image: postgres:16-alpine
+    container_name: inventory-migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/inventory?sslmode=disable
+    volumes:
+      - ./migrations:/migrations
+      - ./scripts:/scripts
+    command: >
+      sh -c "
+        apk add --no-cache bash &&
+        chmod +x /scripts/migrate.sh &&
+        /scripts/migrate.sh
+      "
+
+  api-1:
+    build: .
+    container_name: inventory-api-1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      SERVER_PORT: "8080"
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/inventory?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      LOCK_STRATEGY: pessimistic
+      USE_REDIS_PRE_RESERVE: "true"
+      RESERVATION_TTL: 5m
+      EXPIRY_CHECK_INTERVAL: 30s
+      MAX_SAGA_RETRIES: 3
+      SAGA_RETRY_DELAY: 1s
+      PAYMENT_SUCCESS_RATE: "0.8"
+      PAYMENT_TIMEOUT: 10s
+      ALLOW_PARTIAL_RESERVE: "false"
+      ENABLE_METRICS: "true"
+      ENABLE_TRACING: "true"
+      LOG_LEVEL: info
+    ports:
+      - "8081:8080"
+      - "9091:9090"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  api-2:
+    build: .
+    container_name: inventory-api-2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      SERVER_PORT: "8080"
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/inventory?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      LOCK_STRATEGY: pessimistic
+      USE_REDIS_PRE_RESERVE: "true"
+      RESERVATION_TTL: 5m
+      EXPIRY_CHECK_INTERVAL: 30s
+      MAX_SAGA_RETRIES: 3
+      SAGA_RETRY_DELAY: 1s
+      PAYMENT_SUCCESS_RATE: "0.8"
+      PAYMENT_TIMEOUT: 10s
+      ALLOW_PARTIAL_RESERVE: "false"
+      ENABLE_METRICS: "true"
+      ENABLE_TRACING: "true"
+      LOG_LEVEL: info
+    ports:
+      - "8082:8080"
+      - "9092:9090"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  api-3:
+    build: .
+    container_name: inventory-api-3
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      SERVER_PORT: "8080"
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/inventory?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      LOCK_STRATEGY: pessimistic
+      USE_REDIS_PRE_RESERVE: "true"
+      RESERVATION_TTL: 5m
+      EXPIRY_CHECK_INTERVAL: 30s
+      MAX_SAGA_RETRIES: 3
+      SAGA_RETRY_DELAY: 1s
+      PAYMENT_SUCCESS_RATE: "0.8"
+      PAYMENT_TIMEOUT: 10s
+      ALLOW_PARTIAL_RESERVE: "false"
+      ENABLE_METRICS: "true"
+      ENABLE_TRACING: "true"
+      LOG_LEVEL: info
+    ports:
+      - "8083:8080"
+      - "9093:9090"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  nginx:
+    image: nginx:alpine
+    container_name: inventory-nginx
+    depends_on:
+      - api-1
+      - api-2
+      - api-3
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  loadtest:
+    build:
+      context: ./loadtest
+      dockerfile: Dockerfile
+    container_name: inventory-loadtest
+    depends_on:
+      nginx:
+        condition: service_healthy
+    environment:
+      TARGET_URL: http://nginx
+      VUS: "100"
+      DURATION: "2m"
+      ITEM_ID: item-003
+    volumes:
+      - ./loadtest/results:/results
+    profiles:
+      - loadtest
+
+volumes:
+  postgres_data:
